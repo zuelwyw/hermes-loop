@@ -136,7 +136,7 @@ async function applyMemoryConclusion(mem, { dir, limits, enabled, header }) {
 }
 
 async function harness() {
-  const home = await fsp.mkdtemp(join(os.tmpdir(), 'hermes-approval-'))
+  const home = await fsp.mkdtemp(join(process.env.HL_TEST_TMP || os.tmpdir(), 'hermes-approval-'))
   const rootDir = join(home, 'hermes-loop')
   const skills = join(home, 'skills')
   const memory = join(home, 'memory')

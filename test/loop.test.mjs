@@ -1,9 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, writeFile, mkdir, rm, readdir } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { tmpdir as osTmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
+
+// Runtime file policy may make /tmp read-only; use a writable scratch root.
+const tmpdir = () => process.env.HL_TEST_TMP || osTmpdir()
 
 // 测试全程把 DSH_HOME 指向临时目录：插件的 activity.jsonl 审计日志与全局
 // skill 目录都按 $DSH_HOME 解析，否则会污染真实 ~/.dsh。
@@ -12,7 +15,8 @@ process.env.DSH_HOME = await mkdtemp(join(tmpdir(), 'hermes-loop-tests-'))
 const require = createRequire(import.meta.url)
 const plugin = require('../src/index.js')
 const {
-  reasonKind, contentToText, renderTranscript, rankSuspects, parseConclusion,
+  reasonKind, contentToText, renderTranscript, renderReviewInput, resolveReviewModel,
+  parseSubmittedReview, rankSuspects, parseConclusion,
   sha256, buildSkillMd, mergeFrontmatter, applyConclusion, descriptionOf, stripFrontmatter, DEFAULTS,
 } = plugin.__internals
 
@@ -47,6 +51,39 @@ test('renderTranscript keeps the tail and skips empty messages', () => {
   const tiny = renderTranscript([{ role: 'user', content: 'x'.repeat(500) }], { maxChars: 100, maxMessages: 40 })
   assert.ok(tiny.length <= 100 + '…（早段已按保尾策略截断）\n'.length)
   assert.match(tiny, /早段已按保尾策略截断/)
+})
+
+test('renderReviewInput keeps early evidence for a different model but not the same model', () => {
+  const messages = [
+    { role: 'user', content: 'Never use tabs; spaces only.' },
+    ...Array.from({ length: 30 }, (_, i) => ({ role: 'assistant', content: `filler ${i}` })),
+    { role: 'user', content: 'latest request' },
+  ]
+  const same = renderReviewInput(messages, { lang: 'zh', maxChars: 20000, maxMessages: 6, sameModel: true })
+  const routed = renderReviewInput(messages, { lang: 'zh', maxChars: 20000, maxMessages: 6, sameModel: false })
+  assert.ok(!same.includes('Never use tabs'))
+  assert.match(routed, /Never use tabs; spaces only\./)
+  assert.match(routed, /latest request/)
+})
+
+test('resolveReviewModel prefers explicit selection, then source route, then default', () => {
+  const source = { requestContext: () => ({ provider: 'workbuddy', model: 'hy4flash' }), requestHeader: () => ({ config: { reasoningEffort: 'high' } }) }
+  const defaultModel = { provider: 'openai-codex', model: 'gpt-6' }
+  const explicit = resolveReviewModel({ provider: 'p', model: 'm', reasoningEffort: 'low' }, source, defaultModel)
+  assert.equal(explicit.basis, 'user')
+  assert.deepEqual(explicit.selection, { provider: 'p', model: 'm', reasoningEffort: 'low' })
+  const inherited = resolveReviewModel({}, source, defaultModel)
+  assert.equal(inherited.basis, 'source')
+  assert.deepEqual(inherited.selection, { provider: 'workbuddy', model: 'hy4flash', reasoningEffort: 'high' })
+  const fallback = resolveReviewModel({}, {}, defaultModel)
+  assert.equal(fallback.basis, 'default')
+  assert.deepEqual(fallback.selection, { provider: 'openai-codex', model: 'gpt-6' })
+})
+
+test('parseSubmittedReview accepts a tool submission and rejects a patch without a read hash', () => {
+  const create = parseSubmittedReview({ action: 'create', skill: 'new-skill', description: 'd', body: 'b' })
+  assert.equal(create.action, 'create')
+  assert.equal(parseSubmittedReview({ action: 'patch', skill: 'a-b', body: 'b' }), undefined)
 })
 
 // ── rankSuspects ────────────────────────────────────────────────────────
@@ -218,7 +255,14 @@ function fakeServices(conclusionText) {
   }
   return {
     created,
-    agents: { create: async (opts) => { created.push(opts); return { agent, dispose: async () => {} } } },
+    agents: { create: async (opts) => {
+      created.push(opts)
+      const toolAgent = fakeToolAgent(conclusionText)
+      const originalFollowup = toolAgent.followup.bind(toolAgent)
+      toolAgent.followup = (message) => { created.push(message); originalFollowup(message) }
+      if (typeof opts.setup === 'function') opts.setup(toolAgent.setup, toolAgent)
+      return { agent: toolAgent, dispose: async () => {} }
+    } },
     agentDefaultModel: { currentSelection: () => ({ provider: 'prov', model: 'mdl' }) },
   }
 }
@@ -294,7 +338,12 @@ test('loop end-to-end: auto mode lands the skill in $DSH_HOME/skills', async () 
 test('exclusions and gating: self/subagent/aborted never count, cooldown gates', async () => {
   const services = fakeServices('```json\n{"action":"nothing"}\n```')
   let reviews = 0
-  services.agents.create = async () => { reviews += 1; return { agent: fakeIdleAgent('{"action":"nothing"}'), dispose: async () => {} } }
+  services.agents.create = async (opts) => {
+    reviews += 1
+    const agent = fakeToolAgent('{"action":"nothing"}')
+    if (typeof opts.setup === 'function') opts.setup(agent.setup, agent)
+    return { agent, dispose: async () => {} }
+  }
   const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 60, mode: 'log-only' }, services)
   const session = { id: 'session-gate', header: {}, deriveMessages: () => [] }
   t.fire({ id: 'hermes-loop-review-x', header: {} }, completedTurn) // own namespace
@@ -331,19 +380,62 @@ test('tool/call window also triggers; disabled plugin stays silent', async () =>
   assert.ok(silent.infos.every((m) => !m.includes('log-only mode')))
 })
 
-test('unparseable conclusions are dropped with a warn, not written', async () => {
+test('unsubmitted conclusions are dropped with a warn, not written', async () => {
   const services = fakeServices('I think nothing is worth saving.')
+  const agent = fakeIdleAgent('I think nothing is worth saving.')
+  services.agents.create = async (opts) => {
+    if (typeof opts.setup === 'function') opts.setup(agent.setup || { tools: { restrict() {}, register() {} } }, agent)
+    return { agent, dispose: async () => {} }
+  }
   const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto' }, services)
   const session = { id: 'session-junk', header: {}, deriveMessages: () => [] }
   t.fire(session, completedTurn)
   await new Promise((r) => setTimeout(r, 80))
-  assert.ok(t.warns.some((m) => m.includes('unparseable')), t.warns.join('|'))
+  assert.ok(t.warns.some((m) => m.includes('no submitted conclusion')), t.warns.join('|'))
 })
 
 function fakeIdleAgent(text) {
   return {
     session: { seq: 0, events: [{ seq: 1, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text }] } } }] },
     followup() {}, whenIdle: async () => {}, cancel() {},
+  }
+}
+
+function fakeToolAgent(text, services) {
+  const tools = new Map()
+  const agentCtx = {
+    tools: {
+      restrict() {},
+      register(definition) { tools.set(definition.name, definition); return () => tools.delete(definition.name) },
+    },
+  }
+  const originalRead = (name) => services && services.skills && typeof services.skills.get === 'function'
+    ? services.skills.get(name, {})
+    : Promise.resolve(undefined)
+  return {
+    session: { seq: 0, events: [{ seq: 1, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '' }] } } }] },
+    followup() {},
+    whenIdle: async () => {
+      const match = String(text || '').match(/```(?:json)?\s*([\s\S]*?)```/) || String(text || '').match(/(\{[\s\S]*\})/)
+      if (!match) return
+      let args
+      try { args = JSON.parse(match[1]) } catch { return }
+      if (args.action === 'patch') {
+        const read = tools.get('hermes_loop_read_skill')
+        if (read) {
+          try {
+            const readResult = await read.execute({ name: args.skill }, {})
+            args.baseHash = readResult.baseHash
+            args.baseDescription = readResult.baseDescription
+          } catch { /* submission will reject */ }
+        }
+      }
+      const submit = tools.get('hermes_loop_submit_review')
+      if (submit && args && args.action) await submit.execute(args, {})
+    },
+    cancel() {},
+    setup: agentCtx,
+    tools,
   }
 }
 
@@ -708,7 +800,12 @@ test('POST review-now starts a review for a live session, bypassing thresholds',
   // review 会话运行中重复点 → already-running（用阻塞 agent 模拟）
   let release
   const gate = new Promise((r) => { release = r })
-  services.agents.create = async () => ({ agent: { ...fakeIdleAgent('{"action":"nothing"}'), whenIdle: () => gate }, dispose: async () => {} })
+  services.agents.create = async (opts) => {
+    const agent = fakeToolAgent('{"action":"nothing"}')
+    if (typeof opts.setup === 'function') opts.setup(agent.setup, agent)
+    agent.whenIdle = () => gate
+    return { agent, dispose: async () => {} }
+  }
   const again = await post({ sessionId: 'session-manual' })
   assert.equal(again.body.state, 'started')
   await new Promise((r) => setTimeout(r, 30))
@@ -1017,7 +1114,12 @@ test('curator: disabled setting skips the pass; created conclusions get register
 function countingServices() {
   const services = fakeServices('```json\n{"action":"nothing"}\n```')
   const counter = { reviews: 0 }
-  services.agents.create = async () => { counter.reviews += 1; return { agent: fakeIdleAgent('{"action":"nothing"}'), dispose: async () => {} } }
+  services.agents.create = async (opts) => {
+    counter.reviews += 1
+    const agent = fakeToolAgent('{"action":"nothing"}')
+    if (typeof opts.setup === 'function') opts.setup(agent.setup, agent)
+    return { agent, dispose: async () => {} }
+  }
   return { services, counter }
 }
 
@@ -1123,6 +1225,9 @@ test('review fix: patch succeeds for skills with description longer than the cat
     // snapshot 返回目录截断后的 description（复现真实环境），resourceBase 在全局库内
     services.skills = {
       snapshot: async () => ({ skills: [{ name: 'long-desc-skill', description: longDesc.slice(0, 500), resourceBase: { kind: 'directory', path: skillDir }, invocation: { modelInvocable: true } }], complete: true }),
+      get: async (name) => name === 'long-desc-skill'
+        ? { name, description: longDesc.slice(0, 500), resourceBase: { kind: 'directory', path: skillDir }, invocation: { modelInvocable: true }, content: original }
+        : undefined,
     }
     const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'auto' }, services)
     const session = { id: 'session-longdesc', header: {}, deriveMessages: () => [{ role: 'user', content: 'we used long-desc-skill today' }] }
@@ -1136,7 +1241,7 @@ test('review fix: patch succeeds for skills with description longer than the cat
   }
 })
 
-test('review fix: project-level suspects are not injected (writer only knows the global library)', async () => {
+test('review fix: project-level skills stay in the catalog but are not preloaded as patch targets', async () => {
   const home = await mkdtemp(join(tmpdir(), 'hermes-loop-proj-'))
   const oldHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1151,7 +1256,7 @@ test('review fix: project-level suspects are not injected (writer only knows the
     await new Promise((r) => setTimeout(r, 80))
     const followup = services.created.find((c) => c && c.content)
     const prompt = followup.content[0].text
-    assert.ok(!prompt.includes('### suspect:'), 'project-level skill must not be injected as a suspect (patch would be guaranteed patch-missing)')
+    assert.ok(!prompt.includes('baseHash:'), 'project-level skill must not be preloaded as a patch target')
     assert.ok(prompt.includes('proj-skill'), 'catalog listing still includes it')
   } finally {
     if (oldHome === undefined) delete process.env.DSH_HOME
@@ -1195,19 +1300,14 @@ test('review fix: two same-tick thresholds never run concurrently (serial invari
   let gate
   const hold = new Promise((r) => { gate = r })
   let created = 0
-  services.agents.create = async () => {
+  services.agents.create = async (opts) => {
     created += 1
     inFlight += 1
     maxInFlight = Math.max(maxInFlight, inFlight)
-    return {
-      agent: {
-        session: { seq: 0, events: [{ seq: 1, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '{"action":"nothing"}' }] } } }] },
-        followup() {},
-        whenIdle: () => (created === 1 ? hold : Promise.resolve()), // 第一个复盘吊住
-        cancel() {},
-      },
-      dispose: async () => { inFlight -= 1 },
-    }
+    const agent = fakeToolAgent('{"action":"nothing"}')
+    if (typeof opts.setup === 'function') opts.setup(agent.setup, agent)
+    agent.whenIdle = () => (created === 1 ? hold : Promise.resolve())
+    return { agent, dispose: async () => { inFlight -= 1 } }
   }
   const t = setupPlugin({ turnInterval: 1, cooldownMinutes: 0, mode: 'log-only' }, services)
   const s1 = { id: 'session-serial-1', header: {}, deriveMessages: () => [] }
@@ -1228,6 +1328,8 @@ test('review fix: settings fallback path validates instead of raw Object.assign'
   const { sanitizeSettingsPatch } = plugin.__internals
   assert.deepEqual(sanitizeSettingsPatch({ mode: 'typo', turnInterval: 0, cooldownMinutes: -5 }), {})
   assert.deepEqual(sanitizeSettingsPatch({ mode: 'approval', turnInterval: 3 }), { mode: 'approval', turnInterval: 3 })
+  assert.deepEqual(sanitizeSettingsPatch({ reasoningEffort: 'high', provider: 'p', model: 'm' }), { reasoningEffort: 'high', provider: 'p', model: 'm' })
+  assert.deepEqual(sanitizeSettingsPatch({ reasoningEffort: 42 }), {})
   // 路由级：无 settings scope 时非法 patch 不生效
   const services = fakeServices('```json\n{"action":"nothing"}\n```')
   const t = setupPlugin({}, services) // settings: undefined → 回退路径

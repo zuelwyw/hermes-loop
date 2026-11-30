@@ -198,8 +198,9 @@ function makeTracer() {
 const DEFAULTS = {
   enabled: true,
   mode: 'auto',           // auto | approval | log-only
-  provider: '',           // '' → follow the deployment default selection
+  provider: '',           // '' → follow the current model selection
   model: '',
+  reasoningEffort: '',    // '' → follow the route's default effort
   turnInterval: 10,
   toolCallInterval: 10,
   cooldownMinutes: 30,
@@ -236,6 +237,7 @@ function settingsSchema(S) {
     mode: S.union(['auto', 'approval', 'log-only']).default('auto').volatile(),
     provider: S.string().default('').volatile(),
     model: S.string().default('').volatile(),
+    reasoningEffort: S.string().default('').volatile(),
     turnInterval: S.number().min(1).default(10).volatile(),
     toolCallInterval: S.number().min(0).default(10).volatile(),
     cooldownMinutes: S.number().min(0).default(30).volatile(),
@@ -943,6 +945,7 @@ function sanitizeSettingsPatch(patch) {
   if (typeof patch.mode === 'string' && ['auto', 'approval', 'log-only'].includes(patch.mode)) out.mode = patch.mode
   if (typeof patch.provider === 'string') out.provider = patch.provider
   if (typeof patch.model === 'string') out.model = patch.model
+  if (typeof patch.reasoningEffort === 'string') out.reasoningEffort = patch.reasoningEffort
   const num = (key, min, max) => {
     const v = patch[key]
     if (typeof v === 'number' && Number.isFinite(v) && v >= min && (max === undefined || v <= max)) out[key] = v
@@ -1264,6 +1267,157 @@ function saneConfigValues(config, defaults) {
   return out
 }
 
+/** Model catalogue for the HL review picker. Reuses DSH's live LLM registry. */
+async function buildReviewModelCatalog(ctx) {
+  const llm = ctx.llm
+  if (!llm || typeof llm.listProviders !== 'function' || typeof llm.listModels !== 'function') {
+    return { default: ctx.agentDefaultModel && typeof ctx.agentDefaultModel.currentSelection === 'function' ? ctx.agentDefaultModel.currentSelection() : { provider: '', model: '' }, routableProviders: [], groups: [], failures: [] }
+  }
+  const current = typeof ctx.agentDefaultModel?.currentSelection === 'function'
+    ? ctx.agentDefaultModel.currentSelection()
+    : { provider: '', model: '' }
+  const providers = typeof llm.listProviders === 'function' ? llm.listProviders() : []
+  const entries = await Promise.all(providers.map(async (provider) => {
+    try {
+      const models = await llm.listModels(provider.id)
+      const resolved = await Promise.all(models.map(async (model) => {
+        let reasoning
+        try {
+          const info = typeof llm.resolveModelInfo === 'function' ? await llm.resolveModelInfo(provider.id, model.id) : undefined
+          if (info && Array.isArray(info.reasoning?.efforts)) {
+            reasoning = {
+              efforts: info.reasoning.efforts.map((effort) => ({
+                id: String(effort.id),
+                name: String(effort.name || effort.id),
+                ...effort.description ? { description: String(effort.description) } : {},
+              })),
+              ...info.reasoning.defaultEffort ? { defaultEffort: String(info.reasoning.defaultEffort) } : {},
+            }
+          }
+        } catch { /* exact-route reasoning metadata is optional */ }
+        return {
+          id: model.id,
+          name: String(model.name || model.id),
+          ...reasoning ? { reasoning } : {},
+        }
+      }))
+      return { kind: 'group', group: { id: provider.id, name: String(provider.name || provider.id), models: resolved } }
+    } catch (error) {
+      return { kind: 'failure', failure: { id: provider.id, name: String(provider.name || provider.id), message: String(error && error.message || error) } }
+    }
+  }))
+  return {
+    default: current,
+    routableProviders: entries.filter((e) => e.kind === 'group' && e.group.models.length > 0).map((e) => e.group.id),
+    groups: entries.filter((e) => e.kind === 'group' && e.group.models.length > 0).map((e) => e.group),
+    failures: entries.filter((e) => e.kind === 'failure').map((e) => e.failure),
+  }
+}
+
+function validRoute(route) {
+  return route && typeof route.provider === 'string' && route.provider.length > 0
+    && typeof route.model === 'string' && route.model.length > 0
+    ? { provider: route.provider, model: route.model }
+    : undefined
+}
+
+function sourceRouteOf(session) {
+  if (!session || typeof session.requestContext !== 'function') return undefined
+  try {
+    return validRoute(session.requestContext())
+  } catch { return undefined }
+}
+
+function sourceEffortOf(session) {
+  if (!session || typeof session.requestHeader !== 'function') return undefined
+  try {
+    const effort = session.requestHeader()?.config?.reasoningEffort
+    return typeof effort === 'string' && effort.length > 0 ? effort : undefined
+  } catch { return undefined }
+}
+
+function resolveReviewModel(eff, session, configuredDefault) {
+  const selected = eff.provider && eff.model
+    ? { provider: eff.provider, model: eff.model }
+    : undefined
+  const source = selected === undefined ? sourceRouteOf(session) : undefined
+  const fallback = validRoute(configuredDefault)
+  const route = selected || source || fallback || { provider: '', model: '' }
+  const effort = selected
+    ? (eff.reasoningEffort || undefined)
+    : source
+      ? sourceEffortOf(session)
+      : (eff.reasoningEffort || (configuredDefault && configuredDefault.reasoningEffort) || undefined)
+  return {
+    selection: {
+      ...route,
+      ...effort ? { reasoningEffort: effort } : {},
+    },
+    basis: selected ? 'user' : source ? 'source' : fallback ? 'default' : 'none',
+    source,
+  }
+}
+
+function renderReviewInput(messages, { lang, maxChars, maxMessages, sameModel }) {
+  const limit = Math.max(1000, Number(maxChars) || DEFAULTS.maxTranscriptChars)
+  const cap = Math.max(5, Number(maxMessages) || DEFAULTS.maxTranscriptMessages)
+  const rows = []
+  for (const message of messages || []) {
+    const role = message && typeof message.role === 'string' ? message.role : 'unknown'
+    let text = contentToText(message && message.content).trim()
+    if (text === '') continue
+    if (text.length > TRANSCRIPT_MESSAGE_CHARS) text = text.slice(0, TRANSCRIPT_MESSAGE_CHARS) + '…'
+    rows.push({ role, text })
+  }
+  if (rows.length === 0) return ''
+  const recent = rows.slice(-cap)
+  let prefix = ''
+  if (!sameModel && rows.length > recent.length) {
+    const lines = rows.slice(0, -recent.length).map((row) => {
+      if (row.role === 'user') return `USER: ${row.text.replace(/\s+/g, ' ').slice(0, 300)}`
+      if (row.role === 'assistant') return `ASSISTANT: ${row.text.replace(/\s+/g, ' ').slice(0, 200)}`
+      return `${row.role.toUpperCase()}: ${row.text.replace(/\s+/g, ' ').slice(0, 200)}`
+    })
+    prefix = `[Earlier conversation digest — deterministic condensation; recent messages follow verbatim.]\n${lines.join('\n')}\n\n`
+  }
+  const body = recent.map((row) => `### ${row.role}\n${row.text}`).join('\n\n')
+  const marker = REVIEW_INPUT_TEXT[languageOf(lang)].transcriptTruncated
+  const available = Math.max(0, limit - prefix.length - marker.length - 1)
+  return prefix + (body.length > available ? marker + '\n' + body.slice(body.length - available) : body)
+}
+
+function toolReviewDirective(lang) {
+  return languageOf(lang) === 'zh'
+    ? [
+      '## 本轮采用工具化复盘',
+      '忽略上文「只输出 fenced JSON」的最终回复协议；不要输出 JSON 结论。',
+      '可先用 hermes_loop_search_skills 查找，再用 hermes_loop_read_skill 重读候选技能。',
+      '要修补已有技能，必须先在同一轮读取它，并原样带回工具返回的 baseHash。',
+      '最后调用一次 hermes_loop_submit_review 提交结论；技能与记忆可各提交一项。',
+    ].join('\n')
+    : [
+      '## Tool-based review',
+      'Ignore the fenced-JSON output protocol above; do not answer with a JSON conclusion.',
+      'Use hermes_loop_search_skills and hermes_loop_read_skill before proposing changes.',
+      'A patch requires a fresh read in this run and an unchanged baseHash.',
+      'Finish by calling hermes_loop_submit_review once.',
+    ].join('\n')
+}
+
+function parseSubmittedReview(args) {
+  const raw = {
+    action: args.action,
+    skill: args.skill,
+    description: args.description,
+    body: args.body,
+    baseHash: args.baseHash,
+    baseDescription: args.baseDescription,
+    rationale: args.rationale,
+  }
+  if (args.memory !== undefined) raw.memory = args.memory
+  return parseConclusion(JSON.stringify(raw))
+}
+
 // ── Plugin ──────────────────────────────────────────────────────────────
 
 module.exports = {
@@ -1271,14 +1425,15 @@ module.exports = {
   // 静态注入：apply 在这些服务就绪后才运行（at-file 同款模式）。
   // 动态 ctx.inject(['settings'], cb) 在 apply 内不会触发——skills-management 的
   // settings 注册就是这么静默失效的（平台 gotcha）。
-  inject: ['skills', 'settings', 'agents', 'agentDefaultModel', 'systemPrompt', 'sessions', 'connection'],
+  inject: ['skills', 'settings', 'agents', 'agentDefaultModel', 'llm', 'systemPrompt', 'sessions', 'connection'],
   Config,
   __internals: {
     reasonKind, contentToText, renderTranscript, tokenize, rankSuspects,
     extractFencedJson, parseConclusion, parseMemoryConclusion, sha256, buildSkillMd, mergeFrontmatter, applyConclusion,
+    resolveReviewModel, sourceRouteOf, renderReviewInput, toolReviewDirective, parseSubmittedReview,
     descriptionOf, stripFrontmatter, atomicWrite, DEFAULTS, dshHome, globalSkillsDir, pendingDir,
     setModelInvocation, curatorTransitions, parseCorrectionWords, matchCorrectionWord, sanitizeSettingsPatch,
-    settingsSchema, Config,
+    settingsSchema, Config, buildReviewModelCatalog,
     memoryDir, memoryStoreFile, memoryStoreEnabled, memoryStoreLimit, normalizeEntry,
     parseMemoryEntries, serializeMemoryEntries, scanMemoryEntry, planMemoryChange,
     applyMemoryConclusion, renderMemoryContext, renderReviewMemoryBlock,
@@ -1765,19 +1920,29 @@ module.exports = {
 
       let handle
       try {
+        if (Boolean(eff.provider) !== Boolean(eff.model)) {
+          throw new Error('hermes-loop: a review model selection requires both provider and model')
+        }
         // One language decision per review run, so the catalog fallback, the
         // truncation marker, the memory block, the prompt, and the input
         // headings cannot disagree.
         const lang = language()
-        // 1. transcript tail
+        const currentDefault = typeof ctx.agentDefaultModel?.currentSelection === 'function'
+          ? ctx.agentDefaultModel.currentSelection()
+          : undefined
+        const modelInfo = resolveReviewModel(eff, session, currentDefault)
+        const selection = modelInfo.selection
+        const sameModel = Boolean(modelInfo.source
+          && modelInfo.source.provider === selection.provider
+          && modelInfo.source.model === selection.model)
         const messages = session.deriveMessages()
-        const transcriptText = renderTranscript(messages, {
+        const transcriptText = renderReviewInput(messages, {
+          lang,
           maxChars: eff.maxTranscriptChars,
           maxMessages: eff.maxTranscriptMessages,
-          lang,
+          sameModel,
         })
 
-        // 2. catalog + suspects full text（patch 可行性的前提，§4 输入 3）
         const cwd = session.header && typeof session.header.cwd === 'string' ? session.header.cwd : undefined
         const snapshot = await ctx.skills.snapshot({ cwd, signal: controller.signal })
         const catalog = (snapshot.skills || [])
@@ -1791,26 +1956,47 @@ module.exports = {
           ? catalog.map((s) => `- ${s.name}: ${s.description}`).join('\n')
           : REVIEW_INPUT_TEXT[lang].emptyCatalog
         const suspects = rankSuspects(catalog, transcriptText).slice(0, eff.suspectsTopN)
-        trace('review-inputs', { sessionId, messages: messages.length, catalogSize: catalog.length, suspects: suspects.map((s) => s.name) })
-        const suspectBlocks = []
-        const globalRoot = globalSkillsDir() + sep
-        for (const suspect of suspects) {
-          if (!suspect.resourceBase || suspect.resourceBase.kind !== 'directory' || typeof suspect.resourceBase.path !== 'string') continue
-          // writer 只认全局库（applyConclusion 的 globalDir）——项目级技能注入 baseHash
-          // 也必然 patch-missing，白白误导复盘；不注入
-          if (!resolve(suspect.resourceBase.path).startsWith(globalRoot)) continue
-          const file = join(suspect.resourceBase.path, 'SKILL.md')
-          let content
-          try { content = await fsP.readFile(file, 'utf8') } catch { continue }
-          const hash = sha256(content)
-          if (content.length > SUSPECT_BODY_MAX_CHARS) content = content.slice(0, SUSPECT_BODY_MAX_CHARS) + REVIEW_INPUT_TEXT[lang].truncated
-          // baseDescription 必须取文件全文里的完整值：目录构造时 description 被截断到
-          // catalogDescriptionMax，用截断值做 CAS 基准会让长描述技能永远 cas-conflict
-          suspectBlocks.push(`### suspect: ${suspect.name}\nbaseHash: ${hash}\nbaseDescription: ${JSON.stringify(descriptionOf(content) || '')}\n\n${content}`)
+        trace('review-inputs', {
+          sessionId, messages: messages.length, catalogSize: catalog.length,
+          suspects: suspects.map((s) => s.name), modelBasis: modelInfo.basis, sameModel,
+        })
+        const readSkills = new Map()
+        let submitted = null
+        const readSkill = async (name) => {
+          const skill = typeof ctx.skills.get === 'function'
+            ? await ctx.skills.get(name, { cwd, signal: controller.signal })
+            : undefined
+          if (!skill) throw new Error(`unknown skill: ${name}`)
+          if (skill.invocation && skill.invocation.modelInvocable === false) throw new Error(`skill is not model-invocable: ${name}`)
+          const resource = skill.resourceBase
+          let content = skill.content
+          let baseHash
+          if (resource && resource.kind === 'directory' && typeof resource.path === 'string') {
+            const globalRoot = globalSkillsDir() + sep
+            if (!resolve(resource.path).startsWith(globalRoot)) throw new Error(`skill is outside the writable global library: ${name}`)
+            const file = join(resource.path, 'SKILL.md')
+            content = await fsP.readFile(file, 'utf8')
+            baseHash = sha256(content)
+          }
+          const fullContent = content && content.length > SUSPECT_BODY_MAX_CHARS
+            ? content.slice(0, SUSPECT_BODY_MAX_CHARS) + REVIEW_INPUT_TEXT[lang].truncated
+            : content
+          const baseDescription = descriptionOf(content || '') || skill.description || ''
+          readSkills.set(name, { baseHash, baseDescription })
+          return {
+            name,
+            baseHash: baseHash || null,
+            baseDescription,
+            content: fullContent || '',
+          }
         }
-
-        // 3. zero-tool review agent（进程内、独立会话、不污染会话库）
-        const selection = ctx.agentDefaultModel.currentSelection()
+        const makeReviewTool = (definition) => ({
+          ...definition,
+          output: {
+            schema: definition.output.schema,
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+          },
+        })
         // 不把父 signal 传给 agents.create（issue #7）：创建中途被父 signal abort，
         // dsh 内部会留下一条未接管的 promise 链，unhandledRejection 直接把宿主进程
         // 带崩（exit 1 / 安全模式）。改在创建完成后登记 cancel 监听；abort 若落在
@@ -1818,8 +2004,70 @@ module.exports = {
         handle = await ctx.agents.create({
           sessionId: 'hermes-loop-review-' + randomUUID(),
           meta: { cwd, agentPreset: 'standard', origin: 'subagent' },
-          agentOptions: { provider: eff.provider || selection.provider, model: eff.model || selection.model },
-          setup: (agentCtx) => { agentCtx.tools.restrict({ allow: [] }) },
+          agentOptions: selection,
+          setup: (agentCtx) => {
+            agentCtx.tools.restrict({ allow: [] })
+            agentCtx.tools.register(makeReviewTool({
+              name: 'hermes_loop_search_skills',
+              description: languageOf(lang) === 'zh'
+                ? '按名称或描述查找可供复盘修补的技能。返回候选名称和简介。'
+                : 'Find skills that may need review updates. Returns names and descriptions.',
+              parameters: {
+                query: { type: 'string', required: true, description: 'Required search text.' },
+                limit: { type: 'number', description: 'Maximum number of results (1-10).' },
+              },
+              output: { schema: { results: { type: 'array', items: { type: 'object' } } } },
+              execute: async (args) => {
+                const needle = String(args.query || '').toLowerCase()
+                const limit = Math.min(10, Math.max(1, Number(args.limit) || 5))
+                return {
+                  results: catalog
+                    .filter((s) => !needle || s.name.includes(needle) || s.description.toLowerCase().includes(needle))
+                    .slice(0, limit)
+                    .map((s) => ({ name: s.name, description: s.description })),
+                }
+              },
+            }))
+            agentCtx.tools.register(makeReviewTool({
+              name: 'hermes_loop_read_skill',
+              description: languageOf(lang) === 'zh'
+                ? '读取一份技能全文，供本轮复盘修补。修补前必须先调用。'
+                : 'Read a skill before proposing a patch in this review run.',
+              parameters: { name: { type: 'string', required: true, description: 'Exact skill name.' } },
+              output: { schema: { name: { type: 'string' }, baseHash: { type: 'string' }, baseDescription: { type: 'string' }, content: { type: 'string' } } },
+              execute: async (args) => readSkill(String(args.name || '')),
+            }))
+            agentCtx.tools.register(makeReviewTool({
+              name: 'hermes_loop_submit_review',
+              description: languageOf(lang) === 'zh'
+                ? '提交最终复盘结论。每项修补都必须先重读技能并带回 baseHash。'
+                : 'Submit the final review conclusion. Every patch must use a skill read in this run.',
+              parameters: {
+                action: { type: 'string', required: true, enum: ['nothing', 'create', 'patch'] },
+                skill: { type: 'string' },
+                description: { type: 'string' },
+                body: { type: 'string' },
+                baseHash: { type: 'string' },
+                baseDescription: { type: 'string' },
+                rationale: { type: 'string' },
+                memory: { type: 'object' },
+              },
+              output: { schema: { accepted: { type: 'boolean' } } },
+              execute: async (args) => {
+                if (submitted !== null) throw new Error('review conclusion already submitted')
+                if (args.action === 'patch') {
+                  const read = readSkills.get(args.skill)
+                  if (!read) throw new Error('patch requires a skill read in this run')
+                  if (!read.baseHash || read.baseHash !== args.baseHash) throw new Error('skill changed or baseHash is missing')
+                  args.baseDescription = read.baseDescription
+                }
+                const conclusion = parseSubmittedReview(args)
+                if (!conclusion) throw new Error('invalid review conclusion')
+                submitted = conclusion
+                return { accepted: true }
+              },
+            }))
+          },
         })
         const agent = handle.agent
         const onAbort = () => { try { agent.cancel({ kind: 'parent' }) } catch {} }
@@ -1831,7 +2079,7 @@ module.exports = {
           ctx.logger.warn(`hermes-loop: review for session ${sessionId} aborted (timeout=${eff.reviewTimeoutSec}s / foreground priority)`)
           return
         }
-        trace('review-agent-created', { reviewSession: agent.id })
+        trace('review-agent-created', { reviewSession: agent.id, requestedModel: selection, modelBasis: modelInfo.basis })
 
         // 3.5 当前记忆条目注入（§12.3）：replace/remove 的 oldText 定位与 add 去重都以它为基准
         const memoryOn = MEMORY_STORES.some((s) => memoryStoreEnabled(s, eff))
@@ -1896,9 +2144,9 @@ module.exports = {
           const IT = REVIEW_INPUT_TEXT[lang]
           const prompt = [
             reviewPrompt(eff, lang),
+            toolReviewDirective(lang),
             revision !== undefined ? REVISION_DIRECTIVE[lang](revision) : '',
             '\n## ' + IT.catalog + '\n' + catalogText,
-            suspectBlocks.length > 0 ? '\n## ' + IT.suspects + '\n' + suspectBlocks.join('\n\n---\n\n') : '',
             memoryBlock,
             '\n## ' + IT.transcript + '\n' + transcriptText,
           ].filter(Boolean).join('\n\n')
@@ -1911,17 +2159,25 @@ module.exports = {
           pump()
         }
 
-        trace('review-output', { sessionId, chars: finalText.length, head: finalText.slice(0, 200) })
+        const requestContext = typeof agent.session.requestContext === 'function' ? agent.session.requestContext() : undefined
+        const effectiveModel = requestContext && requestContext.provider && requestContext.model
+          ? { provider: requestContext.provider, model: requestContext.model }
+          : selection
+        trace('review-output', {
+          sessionId, actualModel: effectiveModel, requestedModel: selection,
+          modelBasis: modelInfo.basis, submitted: submitted !== null, chars: finalText.length,
+          head: finalText.slice(0, 200),
+        })
         if (controller.signal.aborted) {
           ctx.logger.warn(`hermes-loop: review for session ${sessionId} aborted (timeout=${eff.reviewTimeoutSec}s / foreground priority)`)
           return
         }
 
-        // 5. conclusion → writer
-        const conclusion = parseConclusion(finalText)
-        if (conclusion === undefined) {
-          trace('conclusion', { sessionId, action: 'unparseable', head: finalText.slice(0, 160).replace(/\s+/g, ' ') })
-          ctx.logger.warn(`hermes-loop: unparseable review conclusion for session ${sessionId}; dropped (fail-closed). head=${finalText.slice(0, 120).replace(/\s+/g, ' ')}`)
+        // 5. conclusion → writer; tool submissions are authoritative, text is ignored.
+        const conclusion = submitted
+        if (conclusion === null) {
+          trace('conclusion', { sessionId, action: 'unsubmitted', head: finalText.slice(0, 160).replace(/\s+/g, ' ') })
+          ctx.logger.warn(`hermes-loop: review for session ${sessionId} produced no submitted conclusion; dropped (fail-closed). head=${finalText.slice(0, 120).replace(/\s+/g, ' ')}`)
           return
         }
         trace('conclusion', {
@@ -2466,6 +2722,10 @@ module.exports = {
           currentReview.messages = e.messages
           currentReview.catalogSize = e.catalogSize
           currentReview.suspects = e.suspects
+        } else if (e.event === 'review-agent-created') {
+          currentReview.requestedModel = e.requestedModel
+        } else if (e.event === 'review-output') {
+          currentReview.actualModel = e.actualModel
         } else if (e.event === 'conclusion') {
           currentReview.action = e.action
           currentReview.skill = e.skill || undefined
@@ -2632,6 +2892,10 @@ module.exports = {
                 sendJson(res, 200, await loopSnapshot(url.searchParams.get('sessionId') || ''))
                 // 响应发出后才启动后台刷新：冷重扫的同步 IO 段不得堵在本响应的 flush 前面
                 kickInvocableIfStale()
+                return
+              }
+              if (req.method === 'GET' && apiPath.endsWith('/hermes-loop/api/model-catalog')) {
+                sendJson(res, 200, await buildReviewModelCatalog(ctx))
                 return
               }
               if (req.method === 'POST' && apiPath.endsWith('/hermes-loop/api/settings')) {

@@ -10,11 +10,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { tmpdir as osTmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 
+const tmpdir = () => process.env.HL_TEST_TMP || osTmpdir()
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const plugin = createRequire(import.meta.url)(join(root, 'src/index.js'))
 const { __internals: I } = plugin

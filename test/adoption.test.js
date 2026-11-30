@@ -21,7 +21,7 @@ const sha256 = (text) => createHash('sha256').update(text, 'utf8').digest('hex')
 // The module reads DSH_HOME at call time; point it at a throwaway root before
 // requiring, so no test can touch the real memory store.
 async function withHome(fn) {
-  const home = await fsp.mkdtemp(join(os.tmpdir(), 'hermes-adopt-'))
+  const home = await fsp.mkdtemp(join(process.env.HL_TEST_TMP || os.tmpdir(), 'hermes-adopt-'))
   const previous = process.env.DSH_HOME
   process.env.DSH_HOME = home
   try {

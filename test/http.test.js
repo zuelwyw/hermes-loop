@@ -18,7 +18,7 @@ const os = require('node:os')
 const { join } = require('node:path')
 
 async function mount(t, { rejection } = {}) {
-  const home = await fsp.mkdtemp(join(os.tmpdir(), 'hermes-http-'))
+  const home = await fsp.mkdtemp(join(process.env.HL_TEST_TMP || os.tmpdir(), 'hermes-http-'))
   const previous = process.env.DSH_HOME
   process.env.DSH_HOME = home
   await fsp.mkdir(join(home, 'hermes-loop', 'pending'), { recursive: true })

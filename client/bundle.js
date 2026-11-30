@@ -33,6 +33,16 @@ window.__ModuleLoader__.load({
         'mode.approval': '待审批',
         'mode.log-only': '仅记录',
         thresholds: '触发阈值',
+        'reviewModel.title': '复盘模型与思考强度',
+        'reviewModel.follow': '跟随当前模型',
+        'reviewModel.model': '模型',
+        'reviewModel.effort': '思考强度',
+        'reviewModel.auto': '自动',
+        'reviewModel.loading': '加载模型目录…',
+        'reviewModel.failed': '模型目录加载失败',
+        'reviewModel.retry': '重试',
+        'reviewModel.partial': '部分提供方不可用，列表可能不完整',
+        'reviewModel.invalid': '已保存的模型或思考强度不可用；请重新选择或恢复跟随/自动',
         turns: '轮次',
         toolCalls: '工具调用',
         progress: '本会话进度',
@@ -203,6 +213,16 @@ window.__ModuleLoader__.load({
         'mode.approval': 'Approval',
         'mode.log-only': 'Log only',
         thresholds: 'Trigger thresholds',
+        'reviewModel.title': 'Review model & reasoning',
+        'reviewModel.follow': 'Follow current model',
+        'reviewModel.model': 'Model',
+        'reviewModel.effort': 'Reasoning effort',
+        'reviewModel.auto': 'Auto',
+        'reviewModel.loading': 'Loading model catalog…',
+        'reviewModel.failed': 'Model catalog failed to load',
+        'reviewModel.retry': 'Retry',
+        'reviewModel.partial': 'Some providers are unavailable; the list may be incomplete',
+        'reviewModel.invalid': 'The saved model or reasoning effort is unavailable; choose again or reset to follow/auto',
         turns: 'turns',
         toolCalls: 'tool calls',
         progress: 'This session',
@@ -399,6 +419,7 @@ window.__ModuleLoader__.load({
       '.hl-help::after{content:attr(data-tip);position:absolute;top:calc(100% + 8px);right:-6px;z-index:60;width:min(360px,72vw);white-space:normal;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-1,inherit);border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.3));border-radius:8px;padding:10px 12px;font-size:12px;font-weight:400;line-height:1.7;text-align:left;box-shadow:0 6px 20px rgba(0,0,0,.25);opacity:0;pointer-events:none;transition:opacity .12s}',
       '.hl-help:hover::after{opacity:1}',
       '.hl-input{background:var(--dsw-alias-bg-layer-1,transparent);border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.3));border-radius:6px;padding:2px 8px;font-size:12px;color:inherit}',
+      '.hl-select{background:var(--dsw-alias-bg-layer-1,#fff);border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.3));border-radius:6px;padding:3px 8px;font-size:12px;color:var(--dsw-alias-label-1,inherit);font-family:inherit}',
       // 技能内容查看按钮 + 弹窗（结构借鉴 skills-management 的 SkDialog）
       '.hl-view{border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.3));border-radius:6px;padding:0 7px;font-size:11px;line-height:1.6;cursor:pointer;background:transparent;color:inherit;font-family:inherit}',
       '.hl-view:hover{background:var(--dsw-alias-bg-layer-3,rgba(128,128,128,.2))}',
@@ -463,6 +484,97 @@ window.__ModuleLoader__.load({
         h('div', { className: 'hl-bar' + (props.pct >= 100 ? ' warn' : '') },
           h('i', { style: { width: props.pct + '%' } })),
         h('span', { className: 'hl-num' }, props.value + ' / ' + props.max))
+    }
+
+    var reviewModelKey = function (provider, model) { return (provider || '') + '\u0000' + (model || '') }
+
+    var ReviewModelPicker = function (props) {
+      var t = props.t
+      var eff = props.eff || {}
+      var nonce = props.nonce
+      var savePatch = props.savePatch
+      var custom = !!(eff.provider && eff.model)
+      var explicitEffort = !!eff.reasoningEffort
+      var _cat = React.useState(null)
+      var catalog = _cat[0]
+      var setCatalog = _cat[1]
+      var _load = React.useState('idle')
+      var loadState = _load[0]
+      var setLoadState = _load[1]
+      React.useEffect(function () {
+        var alive = true
+        setLoadState('loading')
+        fetch('/hermes-loop/api/model-catalog')
+          .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json() })
+          .then(function (d) { if (alive) { setCatalog(d); setLoadState('ready') } })
+          .catch(function () { if (alive) setLoadState('error') })
+        return function () { alive = false }
+      }, [nonce])
+      var groups = catalog && Array.isArray(catalog.groups) ? catalog.groups : []
+      var allModels = []
+      groups.forEach(function (g) { (g.models || []).forEach(function (m) { allModels.push({ group: g, model: m }) }) })
+      var selectedKey = custom ? reviewModelKey(eff.provider, eff.model) : ''
+      var selected = allModels.find(function (x) { return reviewModelKey(x.group.id, x.model.id) === selectedKey })
+      var route = custom
+        ? (selected ? selected : { group: { id: eff.provider, name: eff.provider }, model: { id: eff.model, name: eff.model } })
+        : (function () {
+          var d = catalog && catalog.default ? catalog.default : null
+          if (!d || !d.provider || !d.model) return undefined
+          var found = allModels.find(function (x) { return reviewModelKey(x.group.id, x.model.id) === reviewModelKey(d.provider, d.model) })
+          return found || { group: { id: d.provider, name: d.provider }, model: { id: d.model, name: d.model } }
+        })()
+      var efforts = route && route.model.reasoning && Array.isArray(route.model.reasoning.efforts) ? route.model.reasoning.efforts : []
+      var effort = eff.reasoningEffort || ''
+      var invalid = custom && !selected && loadState === 'ready'
+      var effortAvailable = !explicitEffort || effort === '' || efforts.length === 0 || efforts.some(function (x) { return String(x.id) === effort })
+      var effortInvalid = explicitEffort && !effortAvailable
+      var commit = function (nextProvider, nextModel, nextEffort) {
+        savePatch({
+          provider: nextProvider || '',
+          model: nextModel || '',
+          reasoningEffort: nextEffort || '',
+        })
+      }
+      return h('div', { className: 'hl-card' },
+        h('h3', null, t('reviewModel.title')),
+        h('div', { className: 'hl-row' },
+          h('span', { className: 'hl-mut' }, t('reviewModel.model')),
+          h('select', {
+            className: 'hl-select',
+            value: custom ? selectedKey : '',
+            disabled: loadState === 'loading',
+            onChange: function (e) {
+              var value = e.target.value
+              if (!value) { commit('', '', effort); return }
+              var found = allModels.find(function (x) { return reviewModelKey(x.group.id, x.model.id) === value })
+              if (!found) return
+              var nextEffort = effort && Array.isArray(found.model.reasoning && found.model.reasoning.efforts)
+                && found.model.reasoning.efforts.some(function (x) { return String(x.id) === effort }) ? effort : ''
+              commit(found.group.id, found.model.id, nextEffort)
+            },
+          },
+            h('option', { value: '' }, t('reviewModel.follow')),
+            groups.map(function (g) {
+              return h('optgroup', { key: g.id, label: g.name || g.id },
+                (g.models || []).map(function (m) {
+                  return h('option', { key: m.id, value: reviewModelKey(g.id, m.id) }, m.name || m.id)
+                }))
+            })),
+          h('span', { className: 'hl-mut' }, t('reviewModel.effort')),
+          h('select', {
+            className: 'hl-select',
+            value: effort,
+            disabled: efforts.length === 0,
+            onChange: function (e) { commit(custom ? eff.provider : '', custom ? eff.model : '', e.target.value) },
+          },
+            h('option', { value: '' }, t('reviewModel.auto')),
+            efforts.map(function (x) {
+              return h('option', { key: x.id, value: String(x.id) }, x.name || String(x.id))
+            }))),
+        loadState === 'loading' ? h('div', { className: 'hl-row hl-mut' }, t('reviewModel.loading')) : null,
+        loadState === 'error' ? h('div', { className: 'hl-row hl-err' }, t('reviewModel.failed'), ' ', h('button', { type: 'button', className: 'hl-chip', onClick: function () { props.refresh() } }, t('reviewModel.retry'))) : null,
+        loadState === 'ready' && catalog && catalog.failures && catalog.failures.length > 0 ? h('div', { className: 'hl-row hl-mut' }, t('reviewModel.partial')) : null,
+        invalid || effortInvalid ? h('div', { className: 'hl-row hl-err' }, t('reviewModel.invalid')) : null)
     }
 
     var makeView = function (t) {
@@ -1305,6 +1417,8 @@ window.__ModuleLoader__.load({
               manualFlash.indexOf('error:') === 0 ? manualFlash.slice(6) : t('manualQueued'))
             : null,
 
+          h(ReviewModelPicker, { t: t, eff: eff, nonce: nonce, savePatch: savePatch, refresh: function () { setNonce(function (n) { return n + 1 }) } }),
+
           // 设置卡：模式 + 阈值
           h('div', { className: 'hl-card' },
             h('h3', null, t('thresholds')),
@@ -1597,7 +1711,7 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('conversation.view', function () {
           return ctx.slots.register(
             // order 25：排在 Chat(0)/Trajectory(10)/Context(20) 之后
-            { name: 'conversation.view', id: 'hermes-loop', order: 25, locale: NS, label: function () { return t('tab') } },
+            { name: 'conversation.view', id: 'hermes-loop', order: 25, preferVisible: true, locale: NS, label: function () { return t('tab') } },
             function (props) { return h(View, props) }
           )
         })
