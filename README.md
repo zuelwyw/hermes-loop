@@ -70,3 +70,9 @@ https://raw.githubusercontent.com/zuelwyw/hermes-loop/main/index.json
 | 0.1.11 | 0.1.7-rc.2 | 面板改动只在本次运行内生效（0.1.7 移除了 `ctx.settings.register`），重启还原 |
 
 > **发版约定**：每次发布新版本时，请在上表追加一行，记录该插件版本实际验证所用的 `@deepseek-ai/dsh` 版本。`package.json` 的 `engines.dsh` 声明最低支持版本；本表记录实际验证版本，二者配合使用。
+
+## License
+
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
+Licensed under [MITNC-1.0](LICENSE).
